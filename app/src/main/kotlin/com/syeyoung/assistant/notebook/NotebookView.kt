@@ -1214,7 +1214,7 @@ class NotebookView(context: Context, private val ink: InProgressStrokesView, pri
         }
 
         override fun onDown(e: MotionEvent): Boolean {
-            scroller.forceFinished(true); settle?.cancel()
+            scroller.forceFinished(true); flingRange = null; settle?.cancel()
             if (rects.isNotEmpty()) {
                 dragPage = currentPage
                 val r = rangeFor(dragPage)
@@ -1259,6 +1259,7 @@ class NotebookView(context: Context, private val ink: InProgressStrokesView, pri
             // Otherwise a fling moves within the page.
             if (scrollXf in r.left..r.right && scrollYf in r.top..r.bottom) {
                 scroller.fling(scrollXf.toInt(), scrollYf.toInt(), -vx.toInt(), -vy.toInt(), r.left.toInt(), r.right.toInt(), r.top.toInt(), r.bottom.toInt())
+                flingRange = r
                 postInvalidateOnAnimation()
             } else settlePaged()
             return true
@@ -1314,12 +1315,20 @@ class NotebookView(context: Context, private val ink: InProgressStrokesView, pri
     private data class Bounds(val minX: Int, val maxX: Int, val minY: Int, val maxY: Int)
     private fun scrollBounds(): Bounds = scrollRange().let { Bounds(it.left.toInt(), it.right.toInt(), it.top.toInt(), it.bottom.toInt()) }
 
+    /**
+     * Page by page, the page a fling moves within: kept to that page's range throughout, not the range
+     * of whichever page is nearest the middle as it goes (pages of other sizes would make it jump).
+     */
+    private var flingRange: RectF? = null
+
     override fun computeScroll() {
         if (scroller.computeScrollOffset()) {
             scrollXf = scroller.currX.toFloat(); scrollYf = scroller.currY.toFloat()
-            clampScroll(); afterMove()
+            val r = flingRange
+            if (r != null) { scrollXf = scrollXf.coerceIn(r.left, r.right); scrollYf = scrollYf.coerceIn(r.top, r.bottom) } else clampScroll()
+            afterMove()
             postInvalidateOnAnimation()
-        }
+        } else flingRange = null
     }
 
     // ---- undo ----

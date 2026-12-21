@@ -7,8 +7,7 @@ import android.graphics.pdf.PdfRenderer
 import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.gestures.rememberTransformableState
-import androidx.compose.foundation.gestures.transformable
+import androidx.compose.foundation.gestures.ScrollableDefaults
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -19,10 +18,13 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.foundation.verticalScroll
@@ -47,12 +49,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.TransformOrigin
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
@@ -202,17 +207,44 @@ private fun PdfPages(file: File) {
     // Each page's size as it's drawn (opening every page first is slow for a long book); until then, the first page's.
     val first = remember(renderer) { if (renderer.pageCount == 0) 1 to 1 else renderer.openPage(0).use { it.width to it.height } }
     val sizes = remember(renderer) { androidx.compose.runtime.mutableStateMapOf<Int, Pair<Int, Int>>() }
+    // Zoomed, the list is drawn larger from its top-left corner and shifted sideways by [shiftX] (kept so
+    // no page edge comes off its side); up and down, the list itself scrolls (by the finger's move over
+    // the zoom), so it stays one scroll and can reach the bottom of the last page.
     var scale by remember { mutableFloatStateOf(1f) }
-    var offset by remember { mutableStateOf(Offset.Zero) }
-    val zoom = rememberTransformableState { change, pan, _ ->
-        scale = (scale * change).coerceIn(1f, 4f)
-        offset = if (scale == 1f) Offset.Zero else offset + pan
-    }
-    BoxWithConstraints(Modifier.fillMaxSize()) {
-        val widthPx = with(LocalDensity.current) { (maxWidth - 32.dp).toPx() }.toInt().coerceIn(200, 1800)
+    var shiftX by remember { mutableFloatStateOf(0f) }
+    val list = rememberLazyListState()
+    val fling = ScrollableDefaults.flingBehavior()
+    val scope = rememberCoroutineScope()
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val density = LocalDensity.current
+        val widthPx = with(density) { (maxWidth - 32.dp).toPx() }.toInt().coerceIn(200, 1800)
+        val viewW = constraints.maxWidth.toFloat()
+        val viewH = constraints.maxHeight.toFloat()
+        fun clampX(x: Float, s: Float) = x.coerceIn(viewW - viewW * s, 0f)
         LazyColumn(
-            Modifier.fillMaxSize().transformable(zoom, lockRotationOnZoomPan = true, canPan = { scale > 1f })
-                .graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
+            Modifier.fillMaxSize()
+                .zoomGestures(
+                    isZoomed = { scale > 1f },
+                    onZoom = { c, change ->
+                        val old = scale
+                        val new = (old * change).coerceIn(1f, 4f)
+                        if (new != old) {
+                            // What's under the fingers stays under them.
+                            list.dispatchRawDelta(c.y * (1 / old - 1 / new))
+                            scale = new
+                            shiftX = clampX(c.x - (c.x - shiftX) * (new / old), new)
+                        }
+                    },
+                    onPan = { pan ->
+                        shiftX = clampX(shiftX + pan.x, scale)
+                        list.dispatchRawDelta(-pan.y / scale)
+                    },
+                    onFling = { v -> scope.launch { list.scroll { with(fling) { performFling(-v.y / scale) } } } },
+                )
+                .graphicsLayer { transformOrigin = TransformOrigin(0f, 0f); scaleX = scale; scaleY = scale; translationX = shiftX },
+            state = list,
+            // Zoomed, one finger pans (above): the list doesn't also take it.
+            userScrollEnabled = scale == 1f,
             contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             items(renderer.pageCount) { i ->
@@ -236,6 +268,8 @@ private fun PdfPages(file: File) {
                     page?.let { Image(it.asImageBitmap(), "Page ${i + 1}", Modifier.fillMaxSize()) }
                 }
             }
+            // Zoomed, only the top 1/scale of the list shows: this much more to scroll reaches the end.
+            item { Spacer(Modifier.height(with(density) { (viewH * (1 - 1 / scale)).toDp() })) }
         }
     }
 }
@@ -250,16 +284,29 @@ private fun ZoomableImage(file: File) {
         while (maxOf(bounds.outWidth, bounds.outHeight) / (sample * 2) >= 2048) sample *= 2
         BitmapFactory.decodeFile(file.path, BitmapFactory.Options().apply { inSampleSize = sample })
     } ?: return Text("Couldn't read this image", color = MaterialTheme.colorScheme.error)
+    // Drawn larger from the top-left corner and shifted by [offset], kept so no edge comes off the screen.
     var scale by remember { mutableFloatStateOf(1f) }
     var offset by remember { mutableStateOf(Offset.Zero) }
-    val zoom = rememberTransformableState { change, pan, _ ->
-        scale = (scale * change).coerceIn(1f, 8f)
-        offset = if (scale == 1f) Offset.Zero else offset + pan
+    BoxWithConstraints(Modifier.fillMaxSize().clipToBounds()) {
+        val w = constraints.maxWidth.toFloat()
+        val h = constraints.maxHeight.toFloat()
+        fun clamp(o: Offset, s: Float) = Offset(o.x.coerceIn(w - w * s, 0f), o.y.coerceIn(h - h * s, 0f))
+        Image(
+            bitmap.asImageBitmap(), null,
+            Modifier.fillMaxSize()
+                .zoomGestures(
+                    isZoomed = { scale > 1f },
+                    onZoom = { c, change ->
+                        val new = (scale * change).coerceIn(1f, 8f)
+                        offset = clamp(c - (c - offset) * (new / scale), new)
+                        scale = new
+                    },
+                    onPan = { pan -> offset = clamp(offset + pan, scale) },
+                )
+                .graphicsLayer { transformOrigin = TransformOrigin(0f, 0f); scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y }
+                .padding(8.dp),
+        )
     }
-    Image(
-        bitmap.asImageBitmap(), null,
-        Modifier.fillMaxSize().padding(8.dp).transformable(zoom).graphicsLayer { scaleX = scale; scaleY = scale; translationX = offset.x; translationY = offset.y },
-    )
 }
 
 @Composable
